@@ -208,6 +208,7 @@ function encSliceOrder(ep) {
 let twistMove, flipMove, sliceMove, cornerMove, udMove, slicePermMove, edgeOrderMove, sliceOrderMove;
 let flipSlicePrune, twistSlicePrune, cornerSlicePrune, edgeSlicePrune, cornerDist, edgeOrderDist, sliceOrderDist, flipTwistDist;
 let cornerPhase2LB, edgePhase2LB;
+let sliceOrderLB, sliceToSliceDist;
 let cplMove, eolMove, cplMove8, eolMove8, cplMove5, eolMove5;
 let mitmKeys, mitmVals;
 const MITM_SIZE = 1 << 23;
@@ -453,6 +454,64 @@ function buildTables() {
       for (let m = 0; m < 18; m++) {
         const nidx = sliceMove[sb + m] * 24 + sliceOrderMove[ob + m];
         if (sliceOrderDist[nidx] === 255) { sliceOrderDist[nidx] = d; q[tail++] = nidx; }
+      }
+    }
+  }
+
+  // Slice-order-aware phase-1 bound. A phase-1 ending needs the slice edges in
+  // the slice (sl = 0) but in any order, and the order it lands in prices into
+  // phase 2 through the slice permutation. sliceToSliceDist is the exact move
+  // count to reach sl = 0 from each (slice, slice-order) pair, and sliceOrderLB
+  // adds the cheapest phase-2 slice cost of the order landed in, so both stay
+  // valid lower bounds for phase 1 and for the total length.
+  {
+    const spLB = new Uint8Array(24);
+    for (let sp = 0; sp < 24; sp++) {
+      let mc = 255, me = 255;
+      for (let cp = 0; cp < 40320; cp++) { const v = cornerSlicePrune[cp * 24 + sp]; if (v < mc) mc = v; }
+      for (let ud = 0; ud < 40320; ud++) { const v = edgeSlicePrune[ud * 24 + sp]; if (v < me) me = v; }
+      spLB[sp] = mc > me ? mc : me;
+    }
+    sliceToSliceDist = new Uint8Array(495 * 24).fill(255);
+    sliceOrderLB = new Uint8Array(495 * 24).fill(255);
+    const buckets = [];
+    for (let d = 0; d < 64; d++) buckets.push([]);
+    for (let sp = 0; sp < 24; sp++) {
+      sliceToSliceDist[sp] = 0;
+      sliceOrderLB[sp] = spLB[sp];
+      buckets[spLB[sp]].push(sp);
+    }
+    // BFS for the plain distance to the slice.
+    {
+      const q = new Int32Array(495 * 24);
+      let head = 0, tail = 0;
+      for (let sp = 0; sp < 24; sp++) q[tail++] = sp;
+      while (head < tail) {
+        const idx = q[head++];
+        const sl = (idx / 24) | 0, so = idx - sl * 24;
+        const d = sliceToSliceDist[idx] + 1;
+        const sb = sl * 18, ob = so * 18;
+        for (let m = 0; m < 18; m++) {
+          const nidx = sliceMove[sb + m] * 24 + sliceOrderMove[ob + m];
+          if (sliceToSliceDist[nidx] === 255) { sliceToSliceDist[nidx] = d; q[tail++] = nidx; }
+        }
+      }
+    }
+    // Bucket Dijkstra seeded with the per-order phase-2 slice costs.
+    for (let d = 0; d < 64; d++) {
+      const bucket = buckets[d];
+      for (let bi = 0; bi < bucket.length; bi++) {
+        const idx = bucket[bi];
+        if (sliceOrderLB[idx] !== d) continue;
+        const sl = (idx / 24) | 0, so = idx - sl * 24;
+        const sb = sl * 18, ob = so * 18;
+        for (let m = 0; m < 18; m++) {
+          const nidx = sliceMove[sb + m] * 24 + sliceOrderMove[ob + m];
+          if (sliceOrderLB[nidx] > d + 1) {
+            sliceOrderLB[nidx] = d + 1;
+            if (d + 1 < 64) buckets[d + 1].push(nidx);
+          }
+        }
       }
     }
   }
@@ -823,17 +882,19 @@ function processLeaves(d1) {
 // promising endings far sooner than a fixed move order.
 const chM = new Int32Array(16 * 18), chTw = new Int32Array(16 * 18), chFl = new Int32Array(16 * 18);
 const chSl = new Int32Array(16 * 18), chCp = new Int32Array(16 * 18), chEo = new Int32Array(16 * 18);
+const chSo = new Int32Array(16 * 18);
 const chLb = new Int32Array(16 * 18);
-function dfs1Enum(tw, fl, sl, cp, eoC, rem, prevFace, depth, target, lbHere) {
+function dfs1Enum(tw, fl, sl, cp, eoC, soC, rem, prevFace, depth, target, lbHere) {
   if (++NODES > NODE_LIMIT) { OUT_OF_BUDGET = true; return; }
   if (rem === 0) {
     if (tw === 0 && fl === 0 && sl === 0) leafPhase1(target, cp);
     return;
   }
   if (depth + lbHere > TARGET_LEN) return;
-  const TM = twistMove, FM = flipMove, SM = sliceMove;
+  const TM = twistMove, FM = flipMove, SM = sliceMove, SOM = sliceOrderMove;
   const FS = flipSlicePrune, TS = twistSlicePrune, FT = flipTwistDist, CPL = CUR_CPL, EOL = CUR_EOL;
-  const tb = tw * 18, fb = fl * 18, sb = sl * 18, cb = cp * 18, eb = eoC * 18;
+  const STD = sliceToSliceDist, SOLB = sliceOrderLB;
+  const tb = tw * 18, fb = fl * 18, sb = sl * 18, cb = cp * 18, eb = eoC * 18, sob = soC * 18;
   const nextDepth = depth + 1;
   const rem1 = rem - 1;
   const best = TARGET_LEN;
@@ -853,6 +914,10 @@ function dfs1Enum(tw, fl, sl, cp, eoC, rem, prevFace, depth, target, lbHere) {
     const ft = FT[nfl * 2187 + ntw];
     if (ft > rem1) continue;
     if (ft > lb) lb = ft;
+    const nso = SOM[sob + m];
+    if (STD[nsl * 24 + nso] > rem1) continue;
+    const solb = SOLB[nsl * 24 + nso];
+    if (solb > lb) lb = solb;
     if (nextDepth + lb > best) continue;
     const c = CPL[cb + m];
     const cl = c >> 16;
@@ -867,18 +932,19 @@ function dfs1Enum(tw, fl, sl, cp, eoC, rem, prevFace, depth, target, lbHere) {
     while (pos > base && chLb[pos - 1] > lb) {
       chM[pos] = chM[pos - 1]; chTw[pos] = chTw[pos - 1]; chFl[pos] = chFl[pos - 1];
       chSl[pos] = chSl[pos - 1]; chCp[pos] = chCp[pos - 1]; chEo[pos] = chEo[pos - 1];
+      chSo[pos] = chSo[pos - 1];
       chLb[pos] = chLb[pos - 1];
       pos--;
     }
     chM[pos] = m; chTw[pos] = ntw; chFl[pos] = nfl; chSl[pos] = nsl;
-    chCp[pos] = c & 65535; chEo[pos] = e & 65535; chLb[pos] = lb;
+    chCp[pos] = c & 65535; chEo[pos] = e & 65535; chSo[pos] = nso; chLb[pos] = lb;
     nch++;
   }
   for (let i = 0; i < nch; i++) {
     const pos = base + i;
     const m = chM[pos];
     p1Stack[depth] = m;
-    dfs1Enum(chTw[pos], chFl[pos], chSl[pos], chCp[pos], chEo[pos], rem1, FACE_OF[m], nextDepth, target, chLb[pos]);
+    dfs1Enum(chTw[pos], chFl[pos], chSl[pos], chCp[pos], chEo[pos], chSo[pos], rem1, FACE_OF[m], nextDepth, target, chLb[pos]);
     if (OUT_OF_BUDGET) return;
     if (BEST_LEN <= 14) return;
   }
@@ -899,7 +965,7 @@ function enumVariantDepth(c, mapBack, d1, cpl, eol) {
   // nodes still get their phase-2 searches.
   const lim = NODE_LIMIT;
   NODE_LIMIT = lim - Math.min(250000, Math.max(0, (lim - NODES) >> 1));
-  dfs1Enum(tw, fl, sl, cp, eoC, d1, -1, 0, d1, fullLB(tw, fl, sl, cp, eoC, soC));
+  dfs1Enum(tw, fl, sl, cp, eoC, soC, d1, -1, 0, d1, fullLB(tw, fl, sl, cp, eoC, soC));
   const complete = !OUT_OF_BUDGET;
   NODE_LIMIT = lim;
   if (NODES < lim) OUT_OF_BUDGET = false;
@@ -971,6 +1037,8 @@ function fullLB(tw, fl, sl, cp, eoC, soC) {
   if (e > h) h = e;
   const s = sliceOrderDist[sl * 24 + soC];
   if (s > h) h = s;
+  const g = sliceOrderLB[sl * 24 + soC];
+  if (g > h) h = g;
   return h;
 }
 
@@ -1125,12 +1193,19 @@ function windowOptimize(c, moves) {
 // Node budgets. One pool serves every cube: a first pass gives each cube a shallow
 // enumeration, then the pool flows to whichever cube currently has the longest solution.
 // Counting nodes keeps the allocation identical on every run.
-const TOTAL_NODES = 38000000;
-const SEED_CAP = 1200000;
-const PASS1_CAP = 1600000;
-const CHUNK_NODES = 3000000;
+const TOTAL_NODES = 24000000;
+const SEED_CAP = 600000;
+const PASS1_CAP = 800000;
+const CHUNK_NODES = 1200000;
 const WINDOW_CAP = 800000;
-const WINDOW_RESERVE = 0;
+// Nodes held back from enumeration for the window pass. Enumeration alone rarely
+// exhausts its sweeps at this budget, so without a reserve the window pass never
+// runs; the reserve windows the longest incumbents.
+const WINDOW_RESERVE = 500000;
+// Nodes held back from the main pool so the finalMoves fallback always has room
+// to run inside TOTAL_NODES. Without the reserve the fallback would either get
+// no budget at all or run past the cap and add an unbounded tail to the runtime.
+const FALLBACK_RESERVE = 1000000;
 const MAX_D1 = 14;
 const IDENTITY_MAP = (moves) => moves.slice();
 
@@ -1166,8 +1241,9 @@ function prepareCube(faceletStr) {
     d1cur: variants[0].lb1,
     vcur: 0,
     spent: 0,
-    stuckKey: -1,
-    stuckSpent: 0,
+    sweepCap: 1200000,
+    targetCap: 23,
+    minLb1: Math.min(...variants.map((v) => v.lb1)),
     seedBest: 99,
     windowed: false,
   };
@@ -1187,7 +1263,18 @@ function saveState(st) {
 }
 
 // Advance the (depth, view) pointer past pairs that cannot improve the incumbent.
+// Enumeration targets at most targetCap moves while the incumbent is still long:
+// a target of BEST_LEN - 1 with a 27-move incumbent leaves the phase-1 trees
+// almost unpruned and the phase-2 bounds too loose to finish, so the search
+// burns its budget proving nothing. A capped target prunes hard and any hit
+// still improves the incumbent by several moves. When every pair is exhausted
+// at the cap, the cap relaxes by one and the pointer restarts.
 function skipUseless(st, bestLen) {
+  if (st.d1cur > MAX_D1 && bestLen - 1 > st.targetCap) {
+    st.targetCap++;
+    st.d1cur = st.minLb1;
+    st.vcur = 0;
+  }
   while (st.d1cur <= MAX_D1) {
     if (st.vcur >= st.variants.length) { st.d1cur++; st.vcur = 0; continue; }
     const v = st.variants[st.vcur];
@@ -1196,27 +1283,24 @@ function skipUseless(st, bestLen) {
   }
 }
 
-// Run enumeration chunks for one cube until its phase-1 depth passes maxD1, its node
+// Run enumeration for one cube until its phase-1 depth passes maxD1, its node
 // allowance runs out, or the solution is already short. The pointer persists, so a
-// later chunk resumes where this one stopped.
+// later chunk resumes where this one stopped. The allowance is soft between
+// sweeps: a sweep that starts runs to completion under its own cap, because
+// cutting a sweep short throws its covered region away and the retry pays for
+// that region again. Only a sweep larger than the cap aborts, and its cap
+// doubles for the retry.
 function enumChunk(st, maxD1, allowance) {
   loadState(st);
   const startNodes = NODES;
-  NODE_LIMIT = Math.min(TOTAL_NODES, NODES + allowance);
+  const globalLimit = TOTAL_NODES - FALLBACK_RESERVE - WINDOW_RESERVE;
   while (st.d1cur <= maxD1 && BEST_LEN > 14) {
     skipUseless(st, BEST_LEN);
     if (st.d1cur > maxD1) break;
     const v = st.variants[st.vcur];
-    TARGET_LEN = BEST_LEN - 1;
+    TARGET_LEN = Math.min(BEST_LEN - 1, st.targetCap);
     const bestBefore = BEST_LEN;
-    // A view-depth that already ran out of allowance once gets its previous spend
-    // added back, so the retry reaches past the region the last attempt covered
-    // instead of replaying it.
-    const stuckKey = st.d1cur * 10 + st.vcur;
-    if (st.stuckKey === stuckKey && st.stuckSpent > 0) {
-      NODE_LIMIT = Math.min(TOTAL_NODES, NODE_LIMIT + st.stuckSpent);
-    }
-    const attemptStart = NODES;
+    NODE_LIMIT = Math.min(globalLimit, NODES + st.sweepCap);
     // Restricted bounds apply when the target leaves phase 2 at most eight moves
     // (at most five at the deepest phase-1 depths).
     let res;
@@ -1224,19 +1308,19 @@ function enumChunk(st, maxD1, allowance) {
     else if (st.d1cur >= TARGET_LEN - 8) res = enumVariantDepth(v.cube, v.map, st.d1cur, cplMove8, eolMove8);
     else res = enumVariantDepth(v.cube, v.map, st.d1cur, cplMove, eolMove);
     if (res.seen < v.seedScore) v.seedScore = res.seen;
-    // A view-depth cut short by the allowance stays current: the next chunk retries it
-    // and reaches deeper, and an incumbent improvement in the meantime shrinks its
-    // tree. Only a completed sweep advances the pointer.
     if (res.complete) {
       st.vcur++;
-      st.stuckKey = -1;
-      st.stuckSpent = 0;
+      st.sweepCap = 1200000;
     } else {
-      st.stuckKey = stuckKey;
-      st.stuckSpent = NODES - attemptStart;
+      // The sweep outgrew its cap (or the global pool ran dry). Double the cap
+      // so the retry reaches past the covered region, and stop this chunk
+      // unless the incumbent improved, which shrinks the tree enough that an
+      // immediate retry can finish inside the new cap.
+      st.sweepCap = Math.min(24000000, st.sweepCap * 2);
       if (BEST_LEN >= bestBefore) break;
     }
     if (OUT_OF_BUDGET) break;
+    if (NODES - startNodes >= allowance) break;
   }
   st.spent += NODES - startNodes;
   saveState(st);
@@ -1260,7 +1344,7 @@ function seedCube(st) {
     loadState(st);
     const startNodes = NODES;
     MAP_BACK = IDENTITY_MAP;
-    NODE_LIMIT = Math.min(TOTAL_NODES, NODES + 3000000);
+    NODE_LIMIT = Math.min(TOTAL_NODES - FALLBACK_RESERVE, NODES + 3000000);
     const g = greedySolve(st.cube);
     if (g !== null) considerCandidate(g);
     st.spent += NODES - startNodes;
@@ -1271,7 +1355,7 @@ function seedCube(st) {
 function windowChunk(st) {
   loadState(st);
   const startNodes = NODES;
-  NODE_LIMIT = Math.min(TOTAL_NODES, NODES + WINDOW_CAP);
+  NODE_LIMIT = Math.min(TOTAL_NODES - FALLBACK_RESERVE, NODES + WINDOW_CAP);
   const polished = windowOptimize(st.cube, BEST_MOVES);
   if (polished.length < BEST_LEN && isSolvedCubie(applyMoves(st.cube, polished))) {
     BEST_MOVES = polished;
@@ -1288,7 +1372,10 @@ function finalMoves(st) {
   }
   loadState(st);
   MAP_BACK = IDENTITY_MAP;
-  NODE_LIMIT = NODES + 30000000;
+  // The fallback draws from the same pool as everything else: its limit is the
+  // global cap, never NODES plus a fresh allowance, so no run can spend past
+  // TOTAL_NODES. FALLBACK_RESERVE keeps nodes available for this call.
+  NODE_LIMIT = TOTAL_NODES;
   const fb = greedySolve(st.cube);
   if (fb !== null) {
     const s = simplify(fb);
@@ -1313,22 +1400,29 @@ for (const id of ids) {
   const st = states.get(id);
   if (st === null) continue;
   seedCube(st);
-  if (st.bestLen > 14) enumChunk(st, 12, Math.max(0, PASS1_CAP - st.spent));
+  // The pass-1 allowance has a floor: a cube whose seed sweeps ran long (a high
+  // phase-1 lower bound leaves few shallow endings) still gets enough depth-11
+  // and depth-12 enumeration to escape a poor greedy incumbent.
+  if (st.bestLen > 14) enumChunk(st, 12, Math.max(400000, PASS1_CAP - st.spent));
 }
-// Pool pass: chunks flow to the cube with the widest gap between its incumbent and
-// the cheapest ending bound its seed saw, since that gap bounds the improvement a
-// chunk can still find, discounted by what the cube has already spent so one stubborn
-// cube cannot starve the rest. Ties go to the longer incumbent, then to input order.
+// Pool pass: chunks flow to the cube whose incumbent is worth most to shorten,
+// discounted by what the cube has already spent so chunks rotate through every
+// cube instead of one stubborn cube starving the rest. The ranking squares the
+// incumbent length because the points a move saves grow steeply with length:
+// shaving a 27-move incumbent toward 21 earns several times what shaving a
+// 20-move incumbent by one move earns. The seed's cheapest ending bound proved
+// too optimistic to rank by: a cube can show a low bound yet hold no short
+// solution near it. Ties go to the longer incumbent, then to input order.
 // Enumeration targets one move under the incumbent, so a chunk can land any shorter
 // solution it crosses.
-while (NODES < TOTAL_NODES - WINDOW_RESERVE) {
+while (NODES < TOTAL_NODES - FALLBACK_RESERVE - WINDOW_RESERVE) {
   let pick = null, pickScore = -Infinity;
   for (const id of ids) {
     const st = states.get(id);
     if (st === null || st.bestLen <= 14) continue;
     skipUseless(st, st.bestLen);
     if (st.d1cur > MAX_D1) continue;
-    const score = (st.bestLen - st.seedBest) * 2000000 - st.spent;
+    const score = st.bestLen * st.bestLen * 100000 - st.spent * 4;
     if (pick === null || score > pickScore ||
         (score === pickScore && st.bestLen > pick.bestLen)) {
       pick = st;
@@ -1338,14 +1432,23 @@ while (NODES < TOTAL_NODES - WINDOW_RESERVE) {
   if (pick === null) break;
   enumChunk(pick, MAX_D1, CHUNK_NODES);
 }
-// Window pass: the reserved pool tries to shorten incumbents directly, longest first.
+// Window pass: the reserved pool tries to shorten incumbents directly, longest
+// first, since a longer incumbent holds more windows worth rewriting; ties go
+// to the wider seed gap. Incumbents longer than 22 moves skip the pass: their
+// windows rarely hold a saving worth the search, and enumeration serves them
+// better.
 // A window rewrite can cross the phase boundary in ways the phase-split search misses.
-while (NODES < TOTAL_NODES) {
-  let pick = null;
+// The pass stops at the fallback reserve so finalMoves keeps its budget.
+while (NODES < TOTAL_NODES - FALLBACK_RESERVE) {
+  let pick = null, pickGap = -1;
   for (const id of ids) {
     const st = states.get(id);
-    if (st === null || st.windowed || st.bestLen <= 14 || st.bestMoves === null) continue;
-    if (pick === null || st.bestLen > pick.bestLen) pick = st;
+    if (st === null || st.windowed || st.bestLen <= 14 || st.bestLen > 22 || st.bestMoves === null) continue;
+    const gap = st.bestLen - st.seedBest;
+    if (pick === null || st.bestLen > pick.bestLen || (st.bestLen === pick.bestLen && gap > pickGap)) {
+      pick = st;
+      pickGap = gap;
+    }
   }
   if (pick === null) break;
   windowChunk(pick);
